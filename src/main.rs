@@ -1,5 +1,5 @@
 use reqwest::header::{
-    ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, HeaderMap, HeaderValue, PRAGMA,
+    HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE, CACHE_CONTROL, PRAGMA,
     UPGRADE_INSECURE_REQUESTS, USER_AGENT,
 };
 use reqwest::{Client as HttpClient, Proxy as HttpProxy, Url};
@@ -139,10 +139,7 @@ async fn main() -> AppResult<()> {
 
 fn build_web_client(proxy_url: Option<&str>) -> AppResult<HttpClient> {
     let mut default_headers = HeaderMap::new();
-    default_headers.insert(
-        USER_AGENT,
-        HeaderValue::from_static(DEFAULT_USER_AGENT),
-    );
+    default_headers.insert(USER_AGENT, HeaderValue::from_static(DEFAULT_USER_AGENT));
     default_headers.insert(
         ACCEPT,
         HeaderValue::from_static(
@@ -170,10 +167,7 @@ fn build_web_client(proxy_url: Option<&str>) -> AppResult<HttpClient> {
 }
 
 async fn fetch_chapter_number(client: &HttpClient, url: Url) -> AppResult<u32> {
-    let response = client
-        .get(url)
-        .send()
-        .await?;
+    let response = client.get(url).send().await?;
 
     let status = response.status();
     let html = response.text().await?;
@@ -228,11 +222,13 @@ async fn notify_new_chapters(
     let new_chapters = current_chapter - previous_chapter;
     let user1 = UserId::new(529330119290912774);
     let user2 = UserId::new(745257659036598354);
+    let user3 = UserId::new(536251728526311424);
 
     let message = format!(
-    "{new_chapters} nouveau(x) chapitre(s) disponible(s). Dernier chapitre: {current_chapter}. {} {}",
+    "{new_chapters} nouveau(x) chapitre(s) disponible(s). Dernier chapitre: {current_chapter}. {} {} {}",
     user1.mention(),
     user2.mention(),
+    user3.mention(),
 );
     channel_id.say(discord_http, message).await?;
     Ok(())
@@ -453,7 +449,10 @@ mod tests {
 
     #[test]
     fn startup_retry_delay_caps_at_fifteen_seconds() {
-        assert_eq!(startup_retry_delay(Duration::from_secs(5)), Duration::from_secs(5));
+        assert_eq!(
+            startup_retry_delay(Duration::from_secs(5)),
+            Duration::from_secs(5)
+        );
         assert_eq!(
             startup_retry_delay(Duration::from_secs(60)),
             Duration::from_secs(15)
