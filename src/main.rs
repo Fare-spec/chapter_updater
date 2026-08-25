@@ -15,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::sleep;
@@ -191,7 +191,7 @@ async fn main() -> AppResult<()> {
                 chapter
             }
             Err(error) => {
-                eprintln!("Fetch failed: {error}");
+                eprintln!("Fetch failed: {}", format_error_chain(error.as_ref()));
                 health.fail(FAILURE_UPSTREAM);
                 continue;
             }
@@ -349,24 +349,125 @@ fn build_web_client(proxy_url: Option<&str>) -> AppResult<HttpClient> {
         .timeout(Duration::from_secs(20));
 
     if let Some(proxy_url) = proxy_url {
-        println!("Using configured proxy for chapter fetch.");
+        println!(
+            "Configuring proxy for chapter fetch: {}.",
+            sanitized_endpoint(proxy_url)
+        );
         builder = builder.proxy(HttpProxy::all(proxy_url)?);
+    } else {
+        println!("No proxy configured; chapter fetches will connect directly.");
     }
 
-    Ok(builder.build()?)
+    let client = builder.build()?;
+    println!("HTTP client initialized with a 20s request timeout.");
+    Ok(client)
 }
 
 async fn fetch_chapter_number(client: &HttpClient, url: Url) -> AppResult<u32> {
-    let response = client.get(url).send().await?;
+    let target = sanitized_url(&url);
+    let started = Instant::now();
+    println!("Chapter fetch started: target={target}.");
+
+    let response = match client.get(url).send().await {
+        Ok(response) => response,
+        Err(error) => {
+            let kind = if error.is_timeout() {
+                "timeout"
+            } else if error.is_connect() {
+                "connection"
+            } else if error.is_redirect() {
+                "redirect"
+            } else if error.is_request() {
+                "request"
+            } else {
+                "unknown"
+            };
+            return Err(io::Error::other(format!(
+                "chapter fetch send stage failed after {}ms (kind={kind}, target={target}): {}",
+                started.elapsed().as_millis(),
+                format_error_chain(&error)
+            ))
+            .into());
+        }
+    };
 
     let status = response.status();
-    let html = response.text().await?;
+    let response_url = sanitized_url(response.url());
+    let content_length = response
+        .content_length()
+        .map(|length| length.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    println!(
+        "Chapter fetch response received: status={}, elapsed={}ms, content_length={}, final_url={}.",
+        status.as_u16(),
+        started.elapsed().as_millis(),
+        content_length,
+        response_url
+    );
+    let html = response.text().await.map_err(|error| {
+        io::Error::other(format!(
+            "chapter fetch body stage failed after {}ms: {}",
+            started.elapsed().as_millis(),
+            format_error_chain(&error)
+        ))
+    })?;
+    println!(
+        "Chapter fetch body read: bytes={}, elapsed={}ms.",
+        html.len(),
+        started.elapsed().as_millis()
+    );
 
     if !status.is_success() {
         return Err(io::Error::other(format_request_failure(status.as_u16(), &html)).into());
     }
 
-    extract_chapter_number(&html)
+    let chapter = extract_chapter_number(&html).map_err(|error| {
+        io::Error::other(format!(
+            "chapter fetch parse stage failed after {}ms: {}",
+            started.elapsed().as_millis(),
+            format_error_chain(error.as_ref())
+        ))
+    })?;
+    println!(
+        "Chapter fetch parsed successfully: chapter={chapter}, total_elapsed={}ms.",
+        started.elapsed().as_millis()
+    );
+    Ok(chapter)
+}
+
+fn sanitized_endpoint(raw: &str) -> String {
+    match Url::parse(raw) {
+        Ok(url) => {
+            let host = url.host_str().unwrap_or("unknown");
+            let port = url
+                .port_or_known_default()
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
+            format!("{}://{host}{port}", url.scheme())
+        }
+        Err(_) => "configured endpoint (unparseable for log display)".to_string(),
+    }
+}
+
+fn sanitized_url(url: &Url) -> String {
+    let host = url.host_str().unwrap_or("unknown");
+    let port = url.port().map(|port| format!(":{port}")).unwrap_or_default();
+    format!("{}://{host}{port}{}", url.scheme(), url.path())
+}
+
+fn format_error_chain(error: &dyn Error) -> String {
+    let mut messages = vec![error.to_string()];
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        let message = cause.to_string();
+        if messages.last() != Some(&message) {
+            messages.push(message);
+        }
+        source = cause.source();
+    }
+
+    messages.join("; caused by: ")
 }
 
 fn extract_chapter_number(html: &str) -> AppResult<u32> {
@@ -505,7 +606,8 @@ async fn initialize_chapter_state_from_fetch(
                 health.fail(FAILURE_UPSTREAM);
                 let delay = startup_retry_delay(config.poll_interval);
                 eprintln!(
-                    "Initial fetch failed: {error}. Retrying in {}s.",
+                    "Initial fetch failed: {}. Retrying in {}s.",
+                    format_error_chain(error.as_ref()),
                     delay.as_secs()
                 );
                 sleep(delay).await;
@@ -559,8 +661,8 @@ fn startup_retry_delay(poll_interval: Duration) -> Duration {
 mod tests {
     use super::{
         extract_chapter_number, format_request_failure, health_response, load_chapter_state,
-        read_optional_env, save_chapter_state, startup_retry_delay, FAILURE_DISCORD, FAILURE_STATE,
-        FAILURE_UPSTREAM,
+        read_optional_env, sanitized_endpoint, save_chapter_state, startup_retry_delay,
+        FAILURE_DISCORD, FAILURE_STATE, FAILURE_UPSTREAM,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -684,5 +786,13 @@ mod tests {
             health_response(FAILURE_DISCORD, true),
             ("424 Failed Dependency", "discord_notification_failed")
         );
+    }
+
+    #[test]
+    fn proxy_log_endpoint_omits_credentials() {
+        let endpoint = sanitized_endpoint("socks5h://secret-user:secret-pass@proxy.local:1080");
+
+        assert_eq!(endpoint, "socks5h://proxy.local:1080");
+        assert!(!endpoint.contains("secret"));
     }
 }
