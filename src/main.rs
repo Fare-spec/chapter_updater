@@ -51,6 +51,13 @@ impl HealthState {
         if previous == 0 {
             self.failure_since.store(unix_timestamp(), Ordering::Relaxed);
         }
+        if previous & failure == 0 {
+            eprintln!(
+                "Health dependency failed: {} (active failures: {}).",
+                failure_name(failure),
+                previous | failure
+            );
+        }
     }
 
     fn recover(&self, failure: u8) {
@@ -58,6 +65,22 @@ impl HealthState {
         if previous & !failure == 0 {
             self.failure_since.store(0, Ordering::Relaxed);
         }
+        if previous & failure != 0 {
+            println!(
+                "Health dependency recovered: {} (active failures: {}).",
+                failure_name(failure),
+                previous & !failure
+            );
+        }
+    }
+}
+
+fn failure_name(failure: u8) -> &'static str {
+    match failure {
+        FAILURE_UPSTREAM => "upstream fetch",
+        FAILURE_DISCORD => "Discord notification",
+        FAILURE_STATE => "state storage",
+        _ => "unknown",
     }
 }
 
@@ -109,6 +132,15 @@ async fn main() -> AppResult<()> {
     dotenv::dotenv().ok();
 
     let config = Config::from_env()?;
+    println!(
+        "Starting chapter updater: target_host={}, poll_interval={}s, state_file={}, proxy_configured={}, health_addr={}, health_stale_after={}s.",
+        config.url.host_str().unwrap_or("unknown"),
+        config.poll_interval.as_secs(),
+        config.state_file.display(),
+        config.proxy_url.is_some(),
+        config.health_addr,
+        config.health_stale_after.as_secs()
+    );
     let health = Arc::new(HealthState::new());
     start_health_server(
         &config.health_addr,
@@ -119,9 +151,11 @@ async fn main() -> AppResult<()> {
     let web_client = build_web_client(config.proxy_url.as_deref())?;
     let discord_http = DiscordHttp::new(&config.discord_token);
     let mut last_chapter = initialize_chapter_state(&config, &web_client, &health).await?;
+    println!("Chapter updater ready; tracking chapter {last_chapter}.");
 
     loop {
         sleep(config.poll_interval).await;
+        println!("Starting scheduled chapter check.");
 
         match load_chapter_state(&config.state_file) {
             Ok(Some(saved_chapter)) if saved_chapter != last_chapter => {
@@ -138,6 +172,7 @@ async fn main() -> AppResult<()> {
                     eprintln!("Failed to recreate chapter state: {error}");
                     health.fail(FAILURE_STATE);
                 } else {
+                    println!("Recreated missing chapter state with chapter {last_chapter}.");
                     health.recover(FAILURE_STATE);
                 }
             }
@@ -150,6 +185,9 @@ async fn main() -> AppResult<()> {
         let current_chapter = match fetch_chapter_number(&web_client, config.url.clone()).await {
             Ok(chapter) => {
                 health.recover(FAILURE_UPSTREAM);
+                println!(
+                    "Chapter fetch succeeded: upstream={chapter}, tracked={last_chapter}."
+                );
                 chapter
             }
             Err(error) => {
@@ -160,6 +198,9 @@ async fn main() -> AppResult<()> {
         };
 
         if current_chapter > last_chapter {
+            println!(
+                "New chapter count detected: {last_chapter} -> {current_chapter}; sending Discord notification."
+            );
             match notify_new_chapters(
                 &discord_http,
                 config.channel_id,
@@ -179,7 +220,10 @@ async fn main() -> AppResult<()> {
                         health.recover(FAILURE_STATE);
                     }
 
-                    println!("New chapter detected: {}", last_chapter);
+                    println!(
+                        "Discord notification delivered; now tracking chapter {}.",
+                        last_chapter
+                    );
                 }
                 Err(error) => {
                     eprintln!("Discord notification failed: {error}");
@@ -204,6 +248,8 @@ async fn main() -> AppResult<()> {
             } else {
                 health.recover(FAILURE_STATE);
             }
+        } else {
+            println!("Chapter check complete; no new chapters.");
         }
     }
 }
