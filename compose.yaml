@@ -5,7 +5,18 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      HEALTH_STALE_AFTER_SECS: "0"
+      PROXY_URL: socks5h://host.docker.internal:1080
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - monitoring
     volumes:
       - ./data:/app/data
     expose:
       - "8080"
+
+networks:
+  monitoring:
+    external: true
