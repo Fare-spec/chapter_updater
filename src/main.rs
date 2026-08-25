@@ -13,7 +13,11 @@ use std::error::Error;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 use tokio::time::sleep;
 
 type AppResult<T> = Result<T, Box<dyn Error>>;
@@ -23,6 +27,39 @@ const DEFAULT_STATE_FILE: &str = "chapter_state.txt";
 const DEFAULT_USER_AGENT: &str =
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36";
 const DEFAULT_STARTUP_RETRY_SECS: u64 = 15;
+const DEFAULT_HEALTH_ADDR: &str = "0.0.0.0:8080";
+const DEFAULT_HEALTH_STALE_AFTER_SECS: u64 = 15 * 60;
+const FAILURE_UPSTREAM: u8 = 1;
+const FAILURE_DISCORD: u8 = 1 << 1;
+const FAILURE_STATE: u8 = 1 << 2;
+
+struct HealthState {
+    failures: AtomicU8,
+    failure_since: AtomicU64,
+}
+
+impl HealthState {
+    fn new() -> Self {
+        Self {
+            failures: AtomicU8::new(0),
+            failure_since: AtomicU64::new(0),
+        }
+    }
+
+    fn fail(&self, failure: u8) {
+        let previous = self.failures.fetch_or(failure, Ordering::Relaxed);
+        if previous == 0 {
+            self.failure_since.store(unix_timestamp(), Ordering::Relaxed);
+        }
+    }
+
+    fn recover(&self, failure: u8) {
+        let previous = self.failures.fetch_and(!failure, Ordering::Relaxed);
+        if previous & !failure == 0 {
+            self.failure_since.store(0, Ordering::Relaxed);
+        }
+    }
+}
 
 struct Config {
     discord_token: String,
@@ -31,6 +68,8 @@ struct Config {
     poll_interval: Duration,
     proxy_url: Option<String>,
     state_file: PathBuf,
+    health_addr: String,
+    health_stale_after: Duration,
 }
 
 impl Config {
@@ -45,6 +84,12 @@ impl Config {
         let state_file = PathBuf::from(
             env::var("STATE_FILE").unwrap_or_else(|_| DEFAULT_STATE_FILE.to_string()),
         );
+        let health_addr =
+            env::var("HEALTH_ADDR").unwrap_or_else(|_| DEFAULT_HEALTH_ADDR.to_string());
+        let health_stale_after = Duration::from_secs(read_u64_env(
+            "HEALTH_STALE_AFTER_SECS",
+            DEFAULT_HEALTH_STALE_AFTER_SECS,
+        )?);
 
         Ok(Self {
             discord_token,
@@ -53,6 +98,8 @@ impl Config {
             poll_interval,
             proxy_url,
             state_file,
+            health_addr,
+            health_stale_after,
         })
     }
 }
@@ -62,9 +109,16 @@ async fn main() -> AppResult<()> {
     dotenv::dotenv().ok();
 
     let config = Config::from_env()?;
+    let health = Arc::new(HealthState::new());
+    start_health_server(
+        &config.health_addr,
+        config.health_stale_after,
+        Arc::clone(&health),
+    )
+    .await?;
     let web_client = build_web_client(config.proxy_url.as_deref())?;
     let discord_http = DiscordHttp::new(&config.discord_token);
-    let mut last_chapter = initialize_chapter_state(&config, &web_client).await?;
+    let mut last_chapter = initialize_chapter_state(&config, &web_client, &health).await?;
 
     loop {
         sleep(config.poll_interval).await;
@@ -76,22 +130,31 @@ async fn main() -> AppResult<()> {
                     last_chapter, saved_chapter
                 );
                 last_chapter = saved_chapter;
+                health.recover(FAILURE_STATE);
             }
-            Ok(Some(_)) => {}
+            Ok(Some(_)) => health.recover(FAILURE_STATE),
             Ok(None) => {
                 if let Err(error) = save_chapter_state(&config.state_file, last_chapter) {
                     eprintln!("Failed to recreate chapter state: {error}");
+                    health.fail(FAILURE_STATE);
+                } else {
+                    health.recover(FAILURE_STATE);
                 }
             }
             Err(error) => {
                 eprintln!("Failed to reload chapter state: {error}");
+                health.fail(FAILURE_STATE);
             }
         }
 
         let current_chapter = match fetch_chapter_number(&web_client, config.url.clone()).await {
-            Ok(chapter) => chapter,
+            Ok(chapter) => {
+                health.recover(FAILURE_UPSTREAM);
+                chapter
+            }
             Err(error) => {
                 eprintln!("Fetch failed: {error}");
+                health.fail(FAILURE_UPSTREAM);
                 continue;
             }
         };
@@ -106,16 +169,21 @@ async fn main() -> AppResult<()> {
             .await
             {
                 Ok(()) => {
+                    health.recover(FAILURE_DISCORD);
                     last_chapter = current_chapter;
 
                     if let Err(error) = save_chapter_state(&config.state_file, last_chapter) {
                         eprintln!("Failed to persist chapter state: {error}");
+                        health.fail(FAILURE_STATE);
+                    } else {
+                        health.recover(FAILURE_STATE);
                     }
 
                     println!("New chapter detected: {}", last_chapter);
                 }
                 Err(error) => {
                     eprintln!("Discord notification failed: {error}");
+                    health.fail(FAILURE_DISCORD);
                 }
             }
 
@@ -132,9 +200,85 @@ async fn main() -> AppResult<()> {
 
             if let Err(error) = save_chapter_state(&config.state_file, last_chapter) {
                 eprintln!("Failed to persist chapter state: {error}");
+                health.fail(FAILURE_STATE);
+            } else {
+                health.recover(FAILURE_STATE);
             }
         }
     }
+}
+
+async fn start_health_server(
+    address: &str,
+    stale_after: Duration,
+    health: Arc<HealthState>,
+) -> AppResult<()> {
+    let listener = TcpListener::bind(address).await?;
+    println!(
+        "Health endpoint listening on http://{address}/health (stale after {}s).",
+        stale_after.as_secs()
+    );
+
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = match listener.accept().await {
+                Ok(connection) => connection,
+                Err(error) => {
+                    eprintln!("Health endpoint accept failed: {error}");
+                    continue;
+                }
+            };
+
+            let health = Arc::clone(&health);
+            tokio::spawn(async move {
+                let mut request = [0_u8; 1024];
+                if stream.read(&mut request).await.is_err() {
+                    return;
+                }
+
+                let failures = health.failures.load(Ordering::Relaxed);
+                let failure_since = health.failure_since.load(Ordering::Relaxed);
+                let age = unix_timestamp().saturating_sub(failure_since);
+                let sustained = failures != 0 && age > stale_after.as_secs();
+                let (status, state) = health_response(failures, sustained);
+                let body = format!(
+                    "{{\"status\":\"{state}\",\"failure_age_seconds\":{age},\"stale_after_seconds\":{}}}\n",
+                    stale_after.as_secs()
+                );
+                let response = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    Ok(())
+}
+
+fn health_response(failures: u8, sustained: bool) -> (&'static str, &'static str) {
+    if !sustained {
+        return ("200 OK", "healthy");
+    }
+
+    if failures & FAILURE_STATE != 0 {
+        ("500 Internal Server Error", "state_io_failed")
+    } else if failures & FAILURE_UPSTREAM != 0 {
+        ("502 Bad Gateway", "upstream_fetch_failed")
+    } else if failures & FAILURE_DISCORD != 0 {
+        ("424 Failed Dependency", "discord_notification_failed")
+    } else {
+        ("503 Service Unavailable", "unavailable")
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 fn build_web_client(proxy_url: Option<&str>) -> AppResult<HttpClient> {
@@ -269,9 +413,14 @@ fn load_chapter_state(path: &Path) -> AppResult<Option<u32>> {
     }
 }
 
-async fn initialize_chapter_state(config: &Config, client: &HttpClient) -> AppResult<u32> {
+async fn initialize_chapter_state(
+    config: &Config,
+    client: &HttpClient,
+    health: &HealthState,
+) -> AppResult<u32> {
     match load_chapter_state(&config.state_file) {
         Ok(Some(saved_chapter)) => {
+            health.recover(FAILURE_STATE);
             println!(
                 "Loaded saved chapter: {} ({})",
                 saved_chapter,
@@ -280,21 +429,25 @@ async fn initialize_chapter_state(config: &Config, client: &HttpClient) -> AppRe
             Ok(saved_chapter)
         }
         Err(error) => {
+            health.fail(FAILURE_STATE);
             eprintln!("Failed to load chapter state: {error}. Trying fresh fetch.");
-            initialize_chapter_state_from_fetch(config, client).await
+            initialize_chapter_state_from_fetch(config, client, health).await
         }
-        Ok(None) => initialize_chapter_state_from_fetch(config, client).await,
+        Ok(None) => initialize_chapter_state_from_fetch(config, client, health).await,
     }
 }
 
 async fn initialize_chapter_state_from_fetch(
     config: &Config,
     client: &HttpClient,
+    health: &HealthState,
 ) -> AppResult<u32> {
     loop {
         match fetch_chapter_number(client, config.url.clone()).await {
             Ok(fetched_chapter) => {
+                health.recover(FAILURE_UPSTREAM);
                 save_chapter_state(&config.state_file, fetched_chapter)?;
+                health.recover(FAILURE_STATE);
                 println!(
                     "Initial chapter saved: {} ({})",
                     fetched_chapter,
@@ -303,6 +456,7 @@ async fn initialize_chapter_state_from_fetch(
                 return Ok(fetched_chapter);
             }
             Err(error) => {
+                health.fail(FAILURE_UPSTREAM);
                 let delay = startup_retry_delay(config.poll_interval);
                 eprintln!(
                     "Initial fetch failed: {error}. Retrying in {}s.",
@@ -343,9 +497,11 @@ fn read_optional_env(key: &str) -> Option<String> {
 }
 
 fn read_poll_interval_secs() -> AppResult<u64> {
-    let raw =
-        env::var("POLL_INTERVAL_SECS").unwrap_or_else(|_| DEFAULT_POLL_INTERVAL_SECS.to_string());
+    read_u64_env("POLL_INTERVAL_SECS", DEFAULT_POLL_INTERVAL_SECS)
+}
 
+fn read_u64_env(key: &str, default: u64) -> AppResult<u64> {
+    let raw = env::var(key).unwrap_or_else(|_| default.to_string());
     Ok(raw.parse()?)
 }
 
@@ -356,8 +512,9 @@ fn startup_retry_delay(poll_interval: Duration) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::{
-        extract_chapter_number, format_request_failure, load_chapter_state, read_optional_env,
-        save_chapter_state, startup_retry_delay,
+        extract_chapter_number, format_request_failure, health_response, load_chapter_state,
+        read_optional_env, save_chapter_state, startup_retry_delay, FAILURE_DISCORD, FAILURE_STATE,
+        FAILURE_UPSTREAM,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -456,6 +613,30 @@ mod tests {
         assert_eq!(
             startup_retry_delay(Duration::from_secs(60)),
             Duration::from_secs(15)
+        );
+    }
+
+    #[test]
+    fn health_response_stays_healthy_during_grace_period() {
+        assert_eq!(
+            health_response(FAILURE_UPSTREAM, false),
+            ("200 OK", "healthy")
+        );
+    }
+
+    #[test]
+    fn health_response_identifies_sustained_failures() {
+        assert_eq!(
+            health_response(FAILURE_STATE, true),
+            ("500 Internal Server Error", "state_io_failed")
+        );
+        assert_eq!(
+            health_response(FAILURE_UPSTREAM, true),
+            ("502 Bad Gateway", "upstream_fetch_failed")
+        );
+        assert_eq!(
+            health_response(FAILURE_DISCORD, true),
+            ("424 Failed Dependency", "discord_notification_failed")
         );
     }
 }

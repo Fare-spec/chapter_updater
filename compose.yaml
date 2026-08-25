@@ -7,3 +7,5 @@ services:
       - .env
     volumes:
       - ./data:/app/data
+    expose:
+      - "8080"
