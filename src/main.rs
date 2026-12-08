@@ -4,6 +4,7 @@ use reqwest::header::{
 };
 use reqwest::{Client as HttpClient, Proxy as HttpProxy, Url};
 use scraper::{Html, Selector};
+use serde::{Deserialize, Serialize};
 use serenity::all::ChannelId;
 use serenity::all::UserId;
 use serenity::http::Http as DiscordHttp;
@@ -29,6 +30,7 @@ const DEFAULT_USER_AGENT: &str =
 const DEFAULT_STARTUP_RETRY_SECS: u64 = 15;
 const DEFAULT_HEALTH_ADDR: &str = "0.0.0.0:8080";
 const DEFAULT_HEALTH_STALE_AFTER_SECS: u64 = 15 * 60;
+const DEFAULT_FLARESOLVERR_TIMEOUT_SECS: u64 = 60;
 const FAILURE_UPSTREAM: u8 = 1;
 const FAILURE_DISCORD: u8 = 1 << 1;
 const FAILURE_STATE: u8 = 1 << 2;
@@ -93,6 +95,42 @@ struct Config {
     state_file: PathBuf,
     health_addr: String,
     health_stale_after: Duration,
+    flaresolverr: Option<FlaresolverrConfig>,
+}
+
+struct FlaresolverrConfig {
+    endpoint: Url,
+    proxy_url: Option<String>,
+    timeout: Duration,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FlaresolverrRequest<'a> {
+    cmd: &'static str,
+    url: &'a str,
+    max_timeout: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<FlaresolverrProxy<'a>>,
+}
+
+#[derive(Serialize)]
+struct FlaresolverrProxy<'a> {
+    url: &'a str,
+}
+
+#[derive(Deserialize)]
+struct FlaresolverrResponse {
+    status: String,
+    message: String,
+    solution: Option<FlaresolverrSolution>,
+}
+
+#[derive(Deserialize)]
+struct FlaresolverrSolution {
+    status: u16,
+    response: String,
+    url: String,
 }
 
 impl Config {
@@ -113,6 +151,9 @@ impl Config {
             "HEALTH_STALE_AFTER_SECS",
             DEFAULT_HEALTH_STALE_AFTER_SECS,
         )?);
+        let flaresolverr = read_optional_env("FLARESOLVERR_URL")
+            .map(|raw| build_flaresolverr_config(&raw))
+            .transpose()?;
 
         Ok(Self {
             discord_token,
@@ -123,6 +164,7 @@ impl Config {
             state_file,
             health_addr,
             health_stale_after,
+            flaresolverr,
         })
     }
 }
@@ -133,11 +175,12 @@ async fn main() -> AppResult<()> {
 
     let config = Config::from_env()?;
     println!(
-        "Starting chapter updater: target_host={}, poll_interval={}s, state_file={}, proxy_configured={}, health_addr={}, health_stale_after={}s.",
+        "Starting chapter updater: target_host={}, poll_interval={}s, state_file={}, proxy_configured={}, fetch_backend={}, health_addr={}, health_stale_after={}s.",
         config.url.host_str().unwrap_or("unknown"),
         config.poll_interval.as_secs(),
         config.state_file.display(),
         config.proxy_url.is_some(),
+        if config.flaresolverr.is_some() { "flaresolverr" } else { "direct" },
         config.health_addr,
         config.health_stale_after.as_secs()
     );
@@ -149,8 +192,15 @@ async fn main() -> AppResult<()> {
     )
     .await?;
     let web_client = build_web_client(config.proxy_url.as_deref())?;
+    let flaresolverr_client = build_flaresolverr_client(config.flaresolverr.as_ref())?;
     let discord_http = DiscordHttp::new(&config.discord_token);
-    let mut last_chapter = initialize_chapter_state(&config, &web_client, &health).await?;
+    let mut last_chapter = initialize_chapter_state(
+        &config,
+        &web_client,
+        flaresolverr_client.as_ref(),
+        &health,
+    )
+    .await?;
     println!("Chapter updater ready; tracking chapter {last_chapter}.");
 
     loop {
@@ -182,7 +232,14 @@ async fn main() -> AppResult<()> {
             }
         }
 
-        let current_chapter = match fetch_chapter_number(&web_client, config.url.clone()).await {
+        let current_chapter = match fetch_chapter_number(
+            &web_client,
+            flaresolverr_client.as_ref(),
+            config.flaresolverr.as_ref(),
+            config.url.clone(),
+        )
+        .await
+        {
             Ok(chapter) => {
                 health.recover(FAILURE_UPSTREAM);
                 println!(
@@ -363,7 +420,58 @@ fn build_web_client(proxy_url: Option<&str>) -> AppResult<HttpClient> {
     Ok(client)
 }
 
-async fn fetch_chapter_number(client: &HttpClient, url: Url) -> AppResult<u32> {
+fn build_flaresolverr_config(raw_endpoint: &str) -> AppResult<FlaresolverrConfig> {
+    let mut endpoint = Url::parse(raw_endpoint)?;
+    if !endpoint.path().trim_end_matches('/').ends_with("/v1") {
+        endpoint = endpoint.join("v1")?;
+    }
+
+    Ok(FlaresolverrConfig {
+        endpoint,
+        proxy_url: read_optional_env("FLARESOLVERR_PROXY_URL"),
+        timeout: Duration::from_secs(read_u64_env(
+            "FLARESOLVERR_TIMEOUT_SECS",
+            DEFAULT_FLARESOLVERR_TIMEOUT_SECS,
+        )?),
+    })
+}
+
+fn build_flaresolverr_client(
+    config: Option<&FlaresolverrConfig>,
+) -> AppResult<Option<HttpClient>> {
+    let Some(config) = config else {
+        return Ok(None);
+    };
+
+    println!(
+        "FlareSolverr enabled: endpoint={}, timeout={}s, browser_proxy={}.",
+        sanitized_url(&config.endpoint),
+        config.timeout.as_secs(),
+        config
+            .proxy_url
+            .as_deref()
+            .map(sanitized_endpoint)
+            .unwrap_or_else(|| "disabled".to_string())
+    );
+    let client = HttpClient::builder()
+        .timeout(config.timeout + Duration::from_secs(10))
+        .build()?;
+    Ok(Some(client))
+}
+
+async fn fetch_chapter_number(
+    direct_client: &HttpClient,
+    flaresolverr_client: Option<&HttpClient>,
+    flaresolverr: Option<&FlaresolverrConfig>,
+    url: Url,
+) -> AppResult<u32> {
+    match (flaresolverr_client, flaresolverr) {
+        (Some(client), Some(config)) => fetch_chapter_with_flaresolverr(client, config, url).await,
+        _ => fetch_chapter_direct(direct_client, url).await,
+    }
+}
+
+async fn fetch_chapter_direct(client: &HttpClient, url: Url) -> AppResult<u32> {
     let target = sanitized_url(&url);
     let started = Instant::now();
     println!("Chapter fetch started: target={target}.");
@@ -433,6 +541,118 @@ async fn fetch_chapter_number(client: &HttpClient, url: Url) -> AppResult<u32> {
         started.elapsed().as_millis()
     );
     Ok(chapter)
+}
+
+async fn fetch_chapter_with_flaresolverr(
+    client: &HttpClient,
+    config: &FlaresolverrConfig,
+    url: Url,
+) -> AppResult<u32> {
+    let target = sanitized_url(&url);
+    let started = Instant::now();
+    let max_timeout = u64::try_from(config.timeout.as_millis()).unwrap_or(u64::MAX);
+    let request = FlaresolverrRequest {
+        cmd: "request.get",
+        url: url.as_str(),
+        max_timeout,
+        proxy: config
+            .proxy_url
+            .as_deref()
+            .map(|url| FlaresolverrProxy { url }),
+    };
+    println!(
+        "FlareSolverr fetch started: target={target}, endpoint={}, max_timeout={}ms.",
+        sanitized_url(&config.endpoint),
+        max_timeout
+    );
+
+    let response = client
+        .post(config.endpoint.clone())
+        .json(&request)
+        .send()
+        .await
+        .map_err(|error| {
+            io::Error::other(format!(
+                "FlareSolverr API request failed after {}ms: {}",
+                started.elapsed().as_millis(),
+                format_error_chain(&error)
+            ))
+        })?;
+    let http_status = response.status();
+    let body = response.text().await.map_err(|error| {
+        io::Error::other(format!(
+            "FlareSolverr API response body failed after {}ms: {}",
+            started.elapsed().as_millis(),
+            format_error_chain(&error)
+        ))
+    })?;
+    println!(
+        "FlareSolverr API responded: http_status={}, bytes={}, elapsed={}ms.",
+        http_status.as_u16(),
+        body.len(),
+        started.elapsed().as_millis()
+    );
+    if !http_status.is_success() {
+        return Err(io::Error::other(format!(
+            "FlareSolverr API returned HTTP {}: {}",
+            http_status.as_u16(),
+            body_preview(&body)
+        ))
+        .into());
+    }
+
+    let result: FlaresolverrResponse = serde_json::from_str(&body).map_err(|error| {
+        io::Error::other(format!(
+            "FlareSolverr API returned invalid JSON: {error}; response preview: {}",
+            body_preview(&body)
+        ))
+    })?;
+    if result.status != "ok" {
+        return Err(io::Error::other(format!(
+            "FlareSolverr failed: status={}, message={}",
+            result.status, result.message
+        ))
+        .into());
+    }
+    let solution = result
+        .solution
+        .ok_or_else(|| io::Error::other("FlareSolverr response did not contain a solution"))?;
+    println!(
+        "FlareSolverr solution received: status={}, final_url={}, html_bytes={}, elapsed={}ms.",
+        solution.status,
+        sanitized_endpoint(&solution.url),
+        solution.response.len(),
+        started.elapsed().as_millis()
+    );
+    if !(200..300).contains(&solution.status) {
+        return Err(io::Error::other(format_request_failure(
+            solution.status,
+            &solution.response,
+        ))
+        .into());
+    }
+
+    let chapter = extract_chapter_number(&solution.response).map_err(|error| {
+        io::Error::other(format!(
+            "FlareSolverr HTML parse failed after {}ms: {}",
+            started.elapsed().as_millis(),
+            format_error_chain(error.as_ref())
+        ))
+    })?;
+    println!(
+        "FlareSolverr fetch parsed successfully: chapter={chapter}, total_elapsed={}ms.",
+        started.elapsed().as_millis()
+    );
+    Ok(chapter)
+}
+
+fn body_preview(body: &str) -> String {
+    body.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(240)
+        .collect()
 }
 
 fn sanitized_endpoint(raw: &str) -> String {
@@ -531,13 +751,7 @@ fn save_chapter_state(path: &Path, chapter_number: u32) -> AppResult<()> {
 }
 
 fn format_request_failure(status: u16, body: &str) -> String {
-    let preview: String = body
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(240)
-        .collect();
+    let preview = body_preview(body);
 
     format!(
         "request failed with HTTP {status}. Response preview: {preview}. If this stays on 403 from a VPS, the site is likely blocking the server IP or non-browser traffic."
@@ -563,6 +777,7 @@ fn load_chapter_state(path: &Path) -> AppResult<Option<u32>> {
 async fn initialize_chapter_state(
     config: &Config,
     client: &HttpClient,
+    flaresolverr_client: Option<&HttpClient>,
     health: &HealthState,
 ) -> AppResult<u32> {
     match load_chapter_state(&config.state_file) {
@@ -578,19 +793,29 @@ async fn initialize_chapter_state(
         Err(error) => {
             health.fail(FAILURE_STATE);
             eprintln!("Failed to load chapter state: {error}. Trying fresh fetch.");
-            initialize_chapter_state_from_fetch(config, client, health).await
+            initialize_chapter_state_from_fetch(config, client, flaresolverr_client, health).await
         }
-        Ok(None) => initialize_chapter_state_from_fetch(config, client, health).await,
+        Ok(None) => {
+            initialize_chapter_state_from_fetch(config, client, flaresolverr_client, health).await
+        }
     }
 }
 
 async fn initialize_chapter_state_from_fetch(
     config: &Config,
     client: &HttpClient,
+    flaresolverr_client: Option<&HttpClient>,
     health: &HealthState,
 ) -> AppResult<u32> {
     loop {
-        match fetch_chapter_number(client, config.url.clone()).await {
+        match fetch_chapter_number(
+            client,
+            flaresolverr_client,
+            config.flaresolverr.as_ref(),
+            config.url.clone(),
+        )
+        .await
+        {
             Ok(fetched_chapter) => {
                 health.recover(FAILURE_UPSTREAM);
                 save_chapter_state(&config.state_file, fetched_chapter)?;
@@ -662,7 +887,7 @@ mod tests {
     use super::{
         extract_chapter_number, format_request_failure, health_response, load_chapter_state,
         read_optional_env, sanitized_endpoint, save_chapter_state, startup_retry_delay,
-        FAILURE_DISCORD, FAILURE_STATE, FAILURE_UPSTREAM,
+        FlaresolverrResponse, FAILURE_DISCORD, FAILURE_STATE, FAILURE_UPSTREAM,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -794,5 +1019,25 @@ mod tests {
 
         assert_eq!(endpoint, "socks5h://proxy.local:1080");
         assert!(!endpoint.contains("secret"));
+    }
+
+    #[test]
+    fn flaresolverr_response_deserializes_rendered_html() {
+        let body = r#"{
+            "status": "ok",
+            "message": "Challenge solved!",
+            "solution": {
+                "status": 200,
+                "response": "<html>rendered</html>",
+                "url": "https://example.com/final"
+            }
+        }"#;
+
+        let response: FlaresolverrResponse = serde_json::from_str(body).unwrap();
+        let solution = response.solution.unwrap();
+
+        assert_eq!(response.status, "ok");
+        assert_eq!(solution.status, 200);
+        assert_eq!(solution.response, "<html>rendered</html>");
     }
 }

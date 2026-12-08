@@ -1,0 +1,17 @@
+services:
+  chapter-updater:
+    environment:
+      FLARESOLVERR_URL: http://flaresolverr:8191/v1
+      FLARESOLVERR_PROXY_URL: socks5://host.docker.internal:1080
+    depends_on:
+      - flaresolverr
+
+  flaresolverr:
+    image: ghcr.io/flaresolverr/flaresolverr:latest
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: info
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - monitoring

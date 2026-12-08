@@ -96,6 +96,8 @@ dependencies = [
  "dotenv",
  "reqwest",
  "scraper",
+ "serde",
+ "serde_json",
  "serenity",
  "tokio",
 ]

@@ -32,6 +32,43 @@ HEALTH_ADDR=0.0.0.0:8080
 The JSON response includes `failure_age_seconds`, which is useful when checking
 the endpoint manually.
 
+## Optional FlareSolverr fetching
+
+Set `FLARESOLVERR_URL` to use FlareSolverr instead of Reqwest for the chapter page.
+The app sends a `request.get` command to FlareSolverr's `/v1` API and parses the
+rendered HTML returned in `solution.response`. If the variable is absent, the
+existing direct/SOCKS fetch path is unchanged.
+
+Available variables:
+
+```dotenv
+FLARESOLVERR_URL=http://flaresolverr:8191/v1
+FLARESOLVERR_TIMEOUT_SECS=60
+FLARESOLVERR_PROXY_URL=socks5://host.docker.internal:1080
+```
+
+`FLARESOLVERR_PROXY_URL` is optional and is passed to the browser launched by
+FlareSolverr. It is intentionally separate from `PROXY_URL`: the Chapter Updater
+container uses `PROXY_URL`, while the FlareSolverr container must be able to reach
+its own proxy URL. FlareSolverr documents `socks5://` for this API field rather
+than `socks5h://`.
+
+An optional Compose override runs FlareSolverr internally on the existing
+`monitoring` network without publishing port `8191`:
+
+```bash
+docker compose -f compose.yaml -f compose.flaresolverr.yaml config
+docker compose -f compose.yaml -f compose.flaresolverr.yaml pull
+docker compose -f compose.yaml -f compose.flaresolverr.yaml up -d --force-recreate
+docker compose -f compose.yaml -f compose.flaresolverr.yaml logs --tail=100 chapter-updater flaresolverr
+```
+
+The override gives the FlareSolverr container the Linux host-gateway mapping
+because that container—not Chapter Updater—opens the SOCKS connection. The same
+listener caveat applies: a proxy bound only to `127.0.0.1:1080` will generally not
+be reachable through the Docker host gateway. Verify this on the VPS; the local
+configuration cannot prove proxy reachability.
+
 ## Docker deployment
 
 The Compose service uses normal bridge networking and joins the existing external
